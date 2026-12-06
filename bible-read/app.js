@@ -129,7 +129,7 @@
     qs("#goodtv-play").prop("disabled", true).removeClass("hidden");
   };
 
-  const playSelection = async (state, resumeAt = null, autoplay = true) => {
+  const playSelection = async (state, resumeAt = null, autoplay = true, recoverSeek = false, keepMuted = false) => {
     stopPlayer();
     const active = session;
     const first = queue[position];
@@ -160,7 +160,7 @@
     const firstIndex = position;
     const start = resumeAt != null && resumeAt >= clip.startSeconds && resumeAt < clip.endSeconds
       ? Math.floor(resumeAt) : clip.startSeconds;
-    renderBibleModalForChapter({ bookNum: first.bookNum, chapter: first.chapter, titleText: first.short + first.chapter });
+    renderBibleModalForChapter(first);
     qs("#goodtv-play").prop("disabled", true);
     qs("#goodtv-day-status").text("공식 플레이어 여는 중…");
     try {
@@ -170,9 +170,35 @@
       qs("#goodtv-player-wrap").removeClass("hidden").append(host);
       qs("#goodtv-play").addClass("hidden");
       let started = false;
+      let seekingStart = recoverSeek;
+      const finish = () => {
+        if (session !== active) return;
+        if (position < last) wholeDay = false;
+        if (!repeat) position = last + 1;
+        if (position < queue.length) {
+          playSelection(state);
+          return;
+        }
+        stopPlayer();
+        position = 0;
+        setChapterLink(queue[0]);
+        qs("#goodtv-day-status").text("선택한 분량 재생 완료 ✓");
+        qs("#goodtv-play").removeClass("hidden").prop("disabled", false);
+        if (wholeDay) { markSelectedDayDone(state); render(state); }
+      };
       const sync = () => {
         if (session !== active || !player || !started) return;
         const time = player.getCurrentTime();
+        if (seekingStart) {
+          if (time < start) return;
+          seekingStart = false;
+          if (!keepMuted) player.unMute();
+        }
+        // seekTo 이후에도 선택한 마지막 장의 끝을 지킨다.
+        if (recoverSeek && time >= end) {
+          finish();
+          return;
+        }
         let index = firstIndex;
         while (index < last && time >= chapterClip(queue[index + 1]).startSeconds) index++;
         if (index === position) return;
@@ -180,45 +206,46 @@
         position = index;
         showPosition();
         const item = queue[position];
-        renderBibleModalForChapter({ bookNum: item.bookNum, chapter: item.chapter, titleText: item.short + item.chapter });
+        renderBibleModalForChapter(item);
       };
       readyTimer = setTimeout(fail, 15000);
       player = new yt.Player(host, {
         host: "https://www.youtube-nocookie.com",
         width: "100%", height: "210", videoId: clip.videoId,
-        playerVars: { start, end, autoplay: autoplay ? 1 : 0, playsinline: 1, origin: location.origin },
+        playerVars: { start: recoverSeek ? 0 : start, end, autoplay: autoplay && !recoverSeek ? 1 : 0, playsinline: 1, origin: location.origin },
         events: {
           onReady: () => {
             if (session !== active) return;
             clearTimeout(readyTimer);
             showPosition();
-            timer = setInterval(sync, 350);
+            timer = setInterval(sync, recoverSeek ? 100 : 350);
+            if (recoverSeek) player.mute();
             if (qs("#goodtv-audio-panel").hasClass("hidden")) player.pauseVideo?.();
+            else if (recoverSeek && autoplay) player.playVideo();
           },
           onAutoplayBlocked: () => {
             if (session === active) qs("#goodtv-day-status").text("영상의 ▶ 버튼을 눌러 주세요.");
           },
-          onError: fail,
+          onError: (event) => {
+            if (session !== active) return;
+            // 일부 긴 영상은 지정 시각에서 처음 열 때 HTML5 오류 5를 반환한다.
+            if (event.data === 5 && !started && !recoverSeek && start > 0) {
+              playSelection(state, start, autoplay, true, event.target.isMuted());
+            } else {
+              fail();
+            }
+          },
           onStateChange: (event) => {
             if (session !== active) return;
             if (event.data === yt.PlayerState.PLAYING) {
+              if (seekingStart && !started) player.seekTo(start, true);
               started = true;
               showPosition();
               return;
             }
             if (event.data !== yt.PlayerState.ENDED || !started) return;
-            if (position < last) wholeDay = false;
-            if (!repeat) position = last + 1;
-            if (position < queue.length) {
-              playSelection(state);
-              return;
-            }
-            stopPlayer();
-            position = 0;
-            setChapterLink(queue[0]);
-            qs("#goodtv-day-status").text("선택한 분량 재생 완료 ✓");
-            qs("#goodtv-play").removeClass("hidden").prop("disabled", false);
-            if (wholeDay) { markSelectedDayDone(state); render(state); }
+            if (seekingStart) fail();
+            else finish();
           },
         },
       });
@@ -253,10 +280,15 @@
     }
   };
 
+  const verseLabel = (v) => v.end > v.p ? v.p + "–" + v.end : String(v.p);
+
+  const versesInRange = (verses, start, end) => start == null ? verses :
+    verses.filter((verse) => verse.end >= start && verse.p <= end);
+
   const renderBibleModalForChapter = async ({
     bookNum,
     chapter,
-    titleText,
+    short, vStart, vEnd,
   }) => {
     const active = session;
     // 모달이 열려있을 때만 동기화
@@ -269,11 +301,11 @@
       const longLabel = idx.bookToLong.get(bookNum) || `${bookNum}권`;
       const shortLabel = idx.bookToShort?.get(bookNum) || longLabel.slice(0, 1);
 
-      qs("#bible-modal-title").text(titleText || `${shortLabel}${chapter}`);
-      qs("#bible-modal-subtitle").text(`${longLabel} ${chapter}장`);
+      qs("#bible-modal-title").text((short || shortLabel) + chapter);
+      qs("#bible-modal-subtitle").text(`${longLabel} ${chapter}장` + (vStart == null ? "" : ` ${vStart}–${vEnd}절`));
 
       const $body = qs("#bible-modal-body");
-      let verses = idx.bcToVerses.get(`${bookNum}:${chapter}`) || [];
+      const verses = versesInRange(idx.bcToVerses.get(`${bookNum}:${chapter}`) || [], vStart, vEnd);
 
       const html = `
         <div class="mb-5">
@@ -287,9 +319,7 @@
                     .map(
                       (v) => `
                         <div class="flex gap-2">
-                          <div class="shrink-0 w-7 text-right text-xs text-gray-400 pt-[2px]">${escapeHTML(
-                            v.p
-                          )}</div>
+                          <div class="shrink-0 w-7 text-right text-xs text-gray-400 pt-[2px]">${escapeHTML(verseLabel(v))}</div>
                           <div class="text-gray-900 dark:text-gray-100">${escapeHTML(
                             v.s
                           )}</div>
@@ -355,7 +385,7 @@
       // parts를 chapter 단위로 확장
       for (const part of parts) {
         for (let ch = part.chStart; ch <= part.chEnd; ch++) {
-          out.push({ token, short: parsed.short, bookNum, chapter: ch });
+          out.push({ token, short: parsed.short, bookNum, chapter: ch, vStart: part.vStart, vEnd: part.vEnd });
         }
       }
     }
@@ -365,7 +395,8 @@
   const buildGoodtvRemainingQueue = async (state) => {
     const ctx = currentBibleCtx;
     const queue = await buildGoodtvDayQueue(state);
-    const sameChapter = (item) => item.bookNum === ctx?.bookNum && item.chapter === ctx?.chapter;
+    const sameChapter = (item) => item.bookNum === ctx?.bookNum && item.chapter === ctx?.chapter &&
+      (item.vStart ?? null) === ctx?.vStart && (item.vEnd ?? null) === ctx?.vEnd;
     let start = queue.findIndex((item) => sameChapter(item) && item.token === ctx?.token);
     // 장 범위는 화면에서 개별 장 토큰으로 펼쳐진다.
     if (start < 0) start = queue.findIndex(sameChapter);
@@ -441,7 +472,7 @@
 
       const key = `${r.book}:${r.chapter}`;
       if (!bcToVerses.has(key)) bcToVerses.set(key, []);
-      bcToVerses.get(key).push({ p: r.paragraph, s: r.sentence });
+      bcToVerses.get(key).push({ p: r.paragraph, end: r.paragraphEnd ?? r.paragraph, s: r.sentence });
     }
 
     return { shortToBook, bookToLong, bookToShort, bookToMaxChapter, bcToVerses };
@@ -451,7 +482,7 @@
     if (__bibleIndex) return __bibleIndex;
 
     if (!__bibleDbPromise) {
-      __bibleDbPromise = fetch(BIBLE_DB_URL, { cache: "force-cache" })
+      __bibleDbPromise = fetch(BIBLE_DB_URL, { cache: "no-cache" })
         .then((r) => {
           if (!r.ok) throw new Error(`bible_db.json 로드 실패 (${r.status})`);
           return r.json();
@@ -550,7 +581,7 @@
             part.vStart === part.vEnd
               ? `${parsed.short}${part.chStart}:${part.vStart}`
               : `${parsed.short}${part.chStart}:${part.vStart}-${part.vEnd}`;
-          out.push({ token: rawToken, label: verseLabel });
+          out.push({ token: verseLabel, label: verseLabel });
           continue;
         }
 
@@ -669,14 +700,7 @@
 
       for (const part of parts) {
         for (let ch = part.chStart; ch <= part.chEnd; ch++) {
-          let verses = idx.bcToVerses.get(`${bookNum}:${ch}`) || [];
-
-          if (part.vStart != null && part.chStart === part.chEnd) {
-            verses = verses.filter((v) => {
-              const n = Number(v.p);
-              return Number.isFinite(n) && n >= part.vStart && n <= part.vEnd;
-            });
-          }
+          const verses = versesInRange(idx.bcToVerses.get(`${bookNum}:${ch}`) || [], part.vStart, part.vEnd);
 
           html += `
             <div class="mb-5">
@@ -690,9 +714,7 @@
                         .map(
                           (v) => `
                             <div class="flex gap-2">
-                              <div class="shrink-0 w-7 text-right text-xs text-gray-400 pt-[2px]">${escapeHTML(
-                                v.p
-                              )}</div>
+                              <div class="shrink-0 w-7 text-right text-xs text-gray-400 pt-[2px]">${escapeHTML(verseLabel(v))}</div>
                               <div class="text-gray-900 dark:text-gray-100">${escapeHTML(
                                 v.s
                               )}</div>
@@ -718,6 +740,7 @@
       const first = queue[0];
       const last = queue[queue.length - 1];
       qs("#goodtv-play-range").text(first === last ? first.short + first.chapter : first.short + first.chapter + " ~ " + last.short + last.chapter);
+      if (remaining.some((item) => item.vStart != null)) qs("#goodtv-play-range").append(" · 음원은 장 전체");
       const embedded = !!chapterClip(first);
       qs("#goodtv-play").prop("disabled", !embedded).toggleClass("hidden", !embedded);
       if (!embedded) qs("#goodtv-day-status").text("이 장은 아래 GOODTV 링크에서 들을 수 있어요.");

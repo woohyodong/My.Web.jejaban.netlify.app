@@ -4,10 +4,10 @@ const os = require("os");
 const { execFileSync } = require("child_process");
 
 const sourcePath = path.resolve(
-  "d:/03.woojjajja/03.service/web+server/jejaban.netlify.app/data/제자반_42주_성경읽기안내.xlsx"
+  __dirname, "../data/제자반_42주_성경읽기안내.xlsx"
 );
 const targetPath = path.resolve(
-  "d:/03.woojjajja/03.service/web+server/jejaban.netlify.app/bible-read/data.json"
+  __dirname, "../bible-read/data.json"
 );
 
 const decodeXml = (value) =>
@@ -100,6 +100,8 @@ const buildPlan = (rows) => {
       const readings = parts.map((part) => {
         const parsed = normalizeReadingLine(part, lastBookRef);
         lastBookRef.current = parsed.lastBook;
+        // 원본 표 19주 1일에 적힌 열왕기상 23장은 존재하지 않는다.
+        if (week === 19 && index === 0 && parsed.reading === "왕상20~23") return "왕상20~22";
         return parsed.reading;
       });
 
