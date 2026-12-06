@@ -36,20 +36,7 @@
   const escapeAttr = (s) => escapeHTML(s).replaceAll("`", "&#96;");
 
   // =========================================================
-  // 1) GOODTV Bible MP3 (공식 음원)
-  // =========================================================
-  const GOODTV_AUDIO_BASE =
-    "https://online.goodtv.co.kr/online_bible/goodtvbible/Revision";
-  const pad3 = (n) => String(n).padStart(3, "0");
-
-  const buildGoodTvBibleAudioUrl = (bookNum, chapter) => {
-    if (!Number.isFinite(bookNum) || !Number.isFinite(chapter)) return null;
-    return `${GOODTV_AUDIO_BASE}/${bookNum}/${pad3(chapter)}.mp3`;
-  };
-
-  // =========================================================
-  // 2) GOODTV Audio Panel - 자체 컨트롤
-  // =========================================================
+  // GOODTV 공식 플레이어
   const BIBLE_AUDIO_KEY = "bibleRead:audio:v1";
 
   const getAUDIO = () =>
@@ -59,196 +46,192 @@
 
   const setAUDIO = (o) => safeJSON.write(BIBLE_AUDIO_KEY, o);
 
-  const goodtvAudio = {
-    el: null,
-    playing: false,
-    loading: false,
-    lastUrl: null, // 마지막으로 로드한 음원 URL (패널 토글로 재로딩 방지)
+  let player = null;
+  let session = 0;
+  let queue = [];
+  let wholeDay = false;
+  let position = 0;
+  let repeat = false;
+  let timer = null;
+  let readyTimer = null;
+  let playerApi = null;
+
+  const chapterClip = (item) => {
+    const book = GOODTV_CHAPTERS[item.bookNum];
+    if (!book) return null;
+    const start = book.starts[item.chapter - 1];
+    const end = item.chapter === book.starts.length ? book.duration : book.starts[item.chapter];
+    return Number.isInteger(start) && Number.isInteger(end) && end > start
+      ? { videoId: book.video, startSeconds: start, endSeconds: end }
+      : null;
   };
 
-  const ensureGoodtvAudio = () => {
-    if (goodtvAudio.el) return goodtvAudio.el;
-    const a = new Audio();
-    a.preload = "none";
-    goodtvAudio.el = a;
-    return a;
-  };
-
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  const fmtTime = (sec) => {
-    sec = Math.max(0, Math.floor(sec || 0));
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${String(s).padStart(2, "0")}`;
-  };
-
-  const getGoodtvDayKey = (state) =>
-    `${Number(state?.cycle || 1)}:${Number(state?.selectedDay || 1)}`;
-
-  const getGoodtvQueueItemLabel = (item) =>
-    item ? `${item.short}${item.chapter}` : "";
-
-  const setGoodtvQueueStatus = (prefix, item, idx, total) => {
-    const pos =
-      Number.isFinite(idx) && Number.isFinite(total) && total > 0
-        ? ` (${idx + 1}/${total})`
-        : "";
-    const tail = item ? ` · ${getGoodtvQueueItemLabel(item)}` : "";
-    qs("#goodtv-day-status").text(`${prefix}${pos}${tail}`.trim());
-  };
-
-  const waitForGoodtvAudioReady = (audio, timeoutMs = 8000) =>
-    new Promise((resolve) => {
-      if (audio.readyState >= 2) return resolve(true);
-      let settled = false;
-      let timer = null;
-
-      const finish = (ready) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        audio.removeEventListener("canplay", onReady);
-        audio.removeEventListener("loadedmetadata", onReady);
-        audio.removeEventListener("canplaythrough", onReady);
-        audio.removeEventListener("error", onFail);
-        resolve(ready);
-      };
-
-      const onReady = () => finish(true);
-      const onFail = () => finish(false);
-
-      audio.addEventListener("canplay", onReady, { once: true });
-      audio.addEventListener("loadedmetadata", onReady, { once: true });
-      audio.addEventListener("canplaythrough", onReady, { once: true });
-      audio.addEventListener("error", onFail, { once: true });
-      timer = setTimeout(() => finish(false), timeoutMs);
-    });
-
-  const playGoodtvAudioWithRetry = async (
-    audio,
-    url,
-    { attempts = 3, timeoutMs = 8000, onAttempt, isCurrent = () => true } = {}
-  ) => {
-    let lastError = null;
-
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      if (!isCurrent()) return { ok: false, cancelled: true };
-      try {
-        onAttempt?.(attempt);
-        audio.src = url;
-        audio.load();
-
-        const ready = await waitForGoodtvAudioReady(
-          audio,
-          timeoutMs + (attempt - 1) * 2000
-        );
-        if (!isCurrent()) return { ok: false, cancelled: true };
-        if (!ready) throw new Error("audio-ready-timeout");
-
-        await audio.play();
-        if (!isCurrent()) return { ok: false, cancelled: true };
-        return { ok: true, attempt };
-      } catch (err) {
-        if (!isCurrent()) return { ok: false, cancelled: true };
-        lastError = err;
-        resetGoodtvAudioMedia();
-
-        if (attempt < attempts) await sleep(500 * attempt);
-      }
+  const loadPlayerApi = () => {
+    if (window.YT?.Player) return Promise.resolve(window.YT);
+    if (!playerApi) {
+      playerApi = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        const fail = () => {
+          clearTimeout(timeout);
+          script.remove();
+          playerApi = null;
+          reject(new Error("YouTube 플레이어 로드 실패"));
+        };
+        const timeout = setTimeout(fail, 15000);
+        window.onYouTubeIframeAPIReady = () => {
+          clearTimeout(timeout);
+          resolve(window.YT);
+        };
+        script.onerror = fail;
+        script.src = "https://www.youtube.com/iframe_api";
+        document.head.append(script);
+      });
     }
-
-    return { ok: false, error: lastError };
+    return playerApi;
   };
 
-  const setGoodtvPanelText = (title, sub) => {
-    qs("#goodtv-audio-title").text(title || "GOOD TV 원음");
-    qs("#goodtv-audio-sub").text(sub || "");
+  const stopPlayer = () => {
+    session++;
+    clearTimeout(readyTimer);
+    clearInterval(timer);
+    timer = null;
+    if (player) player.destroy();
+    player = null;
+    qs("#goodtv-player-wrap").empty().addClass("hidden");
   };
 
-  const formatGoodtvRef = async (ctx) => {
-    try {
-      const idx = await loadBibleDb();
-      const long = idx.bookToLong.get(ctx.bookNum) || `${ctx.bookNum}권`;
-      const short = idx.bookToShort?.get(ctx.bookNum) || long.slice(0, 1);
-
-      // 작은 화면에서는 "창2" 처럼 짧게
-      const useShort =
-        window.matchMedia &&
-        window.matchMedia("(max-width: 380px)").matches;
-
-      return useShort ? `${short}${ctx.chapter}` : `${long} ${ctx.chapter}장`;
-    } catch (_) {
-      // DB 로드 실패 시 최소 표기
-      return `${ctx.bookNum}권 ${ctx.chapter}장`;
+  const setChapterLink = (item) => {
+    const book = GOODTV_CHAPTERS[item.bookNum];
+    const start = book?.starts[item.chapter - 1];
+    qs("#goodtv-youtube").toggleClass("hidden", !Number.isInteger(start)).removeAttr("href");
+    if (Number.isInteger(start)) {
+      qs("#goodtv-youtube").attr("href", `https://www.youtube.com/watch?v=${book.video}&t=${start}s`);
     }
+    qs("#goodtv-official").attr("href", `https://goodtvbible.goodtv.co.kr/onbibleread/0/${item.bookNum}/${item.chapter}`)
+      .text(`GOODTV에서 ${item.short}${item.chapter} 듣기 ↗`).removeClass("hidden");
   };
 
-  const setGoodtvPlayBtn = (playing) => {
-    qs("#goodtv-play").text(playing ? "❚❚ 일시정지" : "▶ 재생");
+  const showPosition = () => {
+    const item = queue[position];
+    if (!item) return;
+    setChapterLink(item);
+    qs("#goodtv-day-status").text(`${item.short}${item.chapter} · ${position + 1}/${queue.length}`);
   };
 
-  const setGoodtvLoading = (loading) => {
-    goodtvAudio.loading = loading;
-    qs("#goodtv-play").prop("disabled", loading).attr("aria-busy", String(loading));
-  };
-
-  const resetGoodtvAudioMedia = ({ clearLastUrl = false } = {}) => {
-    const a = ensureGoodtvAudio();
-    try {
-      a.pause();
-      a.removeAttribute("src");
-      a.load();
-    } catch (_) {}
-    goodtvAudio.playing = false;
-    if (clearLastUrl) goodtvAudio.lastUrl = null;
-    setGoodtvPlayBtn(false);
-  };
-
-  const stopGoodtvAudio = () => {
-    const a = ensureGoodtvAudio();
-    try {
-      a.pause();
-      a.currentTime = 0;
-    } catch (_) {}
-    goodtvAudio.playing = false;
-    setGoodtvPlayBtn(false);
-    qs("#goodtv-seek").val(0);
-    qs("#goodtv-time").text("0:00");
-    qs("#goodtv-duration").text("0:00");
-  };
-
-  // =========================================================
-  // 2.1) "패널은 유지, 상태만 초기화" (Day 변경 / 구절 변경 공통)
-  // =========================================================
   const resetGoodtvStateKeepPanel = () => {
-    // ✅ 패널 hidden 토글은 건드리지 않음
-    try {
-      stopGoodtvDayQueue();
-    } catch (_) {}
-    try {
-      stopGoodtvAudio();
-    } catch (_) {}
-
-    const a = ensureGoodtvAudio();
-    try {
-      a.removeAttribute("src"); // ✅ 잔상 방지
-      a.load();
-    } catch (_) {}
-
-    goodtvAudio.lastUrl = null;
+    stopPlayer();
+    queue = [];
+    position = 0;
+    wholeDay = false;
     currentBibleCtx = null;
-
-    // 표시 초기화
-    qs("#goodtv-day-status").text("");
-    qs("#goodtv-play-range").text("");
-    setGoodtvLoading(false);
-    setGoodtvPanelText("GOOD TV 원음", "");
+    qs("#goodtv-play-range, #goodtv-day-status").text("");
+    qs("#goodtv-official, #goodtv-youtube").removeAttr("href").addClass("hidden");
+    qs("#goodtv-play").prop("disabled", true).removeClass("hidden");
   };
 
-  // Day 변경 시 GOODTV 패널/컨트롤 초기화 (패널은 유지)
-  const resetGoodtvForDayChange = () => {
-    resetGoodtvStateKeepPanel(); // ✅
+  const playSelection = async (state, resumeAt = null, autoplay = true) => {
+    stopPlayer();
+    const active = session;
+    const first = queue[position];
+    if (!first) return;
+    showPosition();
+    const clip = chapterClip(first);
+    const fail = () => {
+      if (session !== active) return;
+      stopPlayer();
+      qs("#goodtv-play").removeClass("hidden").prop("disabled", false);
+      qs("#goodtv-day-status").text("앱에서 재생할 수 없어요. 아래 링크에서 이어서 들어 주세요.");
+    };
+    if (!clip) {
+      qs("#goodtv-play").addClass("hidden");
+      qs("#goodtv-day-status").text("이 장은 아래 GOODTV 링크에서 들을 수 있어요.");
+      return;
+    }
+
+    // 같은 영상에서 이어지는 장은 한 구간으로 재생해 장 사이에 끊김이 없게 한다.
+    let last = position;
+    let end = clip.endSeconds;
+    while (last + 1 < queue.length && !repeat) {
+      const next = chapterClip(queue[last + 1]);
+      if (!next || next.videoId !== clip.videoId || next.startSeconds !== end) break;
+      end = next.endSeconds;
+      last++;
+    }
+    const firstIndex = position;
+    const start = resumeAt != null && resumeAt >= clip.startSeconds && resumeAt < clip.endSeconds
+      ? Math.floor(resumeAt) : clip.startSeconds;
+    renderBibleModalForChapter({ bookNum: first.bookNum, chapter: first.chapter, titleText: first.short + first.chapter });
+    qs("#goodtv-play").prop("disabled", true);
+    qs("#goodtv-day-status").text("공식 플레이어 여는 중…");
+    try {
+      const yt = await loadPlayerApi();
+      if (session !== active) return;
+      const host = document.createElement("div");
+      qs("#goodtv-player-wrap").removeClass("hidden").append(host);
+      qs("#goodtv-play").addClass("hidden");
+      let started = false;
+      const sync = () => {
+        if (session !== active || !player || !started) return;
+        const time = player.getCurrentTime();
+        let index = firstIndex;
+        while (index < last && time >= chapterClip(queue[index + 1]).startSeconds) index++;
+        if (index === position) return;
+        if (index > position + 1) wholeDay = false;
+        position = index;
+        showPosition();
+        const item = queue[position];
+        renderBibleModalForChapter({ bookNum: item.bookNum, chapter: item.chapter, titleText: item.short + item.chapter });
+      };
+      readyTimer = setTimeout(fail, 15000);
+      player = new yt.Player(host, {
+        host: "https://www.youtube-nocookie.com",
+        width: "100%", height: "210", videoId: clip.videoId,
+        playerVars: { start, end, autoplay: autoplay ? 1 : 0, playsinline: 1, origin: location.origin },
+        events: {
+          onReady: () => {
+            if (session !== active) return;
+            clearTimeout(readyTimer);
+            showPosition();
+            timer = setInterval(sync, 350);
+            if (qs("#goodtv-audio-panel").hasClass("hidden")) player.pauseVideo?.();
+          },
+          onAutoplayBlocked: () => {
+            if (session === active) qs("#goodtv-day-status").text("영상의 ▶ 버튼을 눌러 주세요.");
+          },
+          onError: fail,
+          onStateChange: (event) => {
+            if (session !== active) return;
+            if (event.data === yt.PlayerState.PLAYING) {
+              started = true;
+              showPosition();
+              return;
+            }
+            if (event.data !== yt.PlayerState.ENDED || !started) return;
+            if (position < last) wholeDay = false;
+            if (!repeat) position = last + 1;
+            if (position < queue.length) {
+              playSelection(state);
+              return;
+            }
+            stopPlayer();
+            position = 0;
+            setChapterLink(queue[0]);
+            qs("#goodtv-day-status").text("선택한 분량 재생 완료 ✓");
+            qs("#goodtv-play").removeClass("hidden").prop("disabled", false);
+            if (wholeDay) { markSelectedDayDone(state); render(state); }
+          },
+        },
+      });
+    } catch (_) { fail(); }
+  };
+
+  const bindGoodtvControls = (state) => {
+    qs("#goodtv-play").on("click", () => playSelection(state));
+    qs("#goodtv-repeat").on("click", () => {
+      repeat = !repeat;
+      qs("#goodtv-repeat").attr("aria-pressed", String(repeat)).toggleClass("bg-blue-100 dark:bg-blue-900", repeat);
+      if (player) playSelection(state, player.getCurrentTime?.(), player.getPlayerState?.() !== 2);
+    });
   };
 
   const toggleGoodtvPanel = async () => {
@@ -266,154 +249,23 @@
     } else {
       $panel.addClass("hidden");
       qs("#open-label").text("▼");
-      // NOTE: 패널 토글은 UI만 처리 (재생/큐 재생에는 영향 없음)
+      if (player) player.pauseVideo?.();
     }
   };
 
-  const bindGoodtvControls = (state) => {
-    const a = ensureGoodtvAudio();
-
-    if (!a.__goodtvRuntimeStatusBound) {
-      a.__goodtvRuntimeStatusBound = true;
-
-      a.addEventListener("playing", () => {
-        if (!goodtvDayRuntime.playing) return;
-        setGoodtvQueueStatus("재생 중…", goodtvDayRuntime.queue[goodtvDayRuntime.idx], goodtvDayRuntime.idx, goodtvDayRuntime.queue.length);
-      });
-
-      a.addEventListener("waiting", () => {
-        if (!goodtvDayRuntime.playing) return;
-        setGoodtvQueueStatus(
-          "버퍼링 중…",
-          goodtvDayRuntime.queue[goodtvDayRuntime.idx],
-          goodtvDayRuntime.idx,
-          goodtvDayRuntime.queue.length
-        );
-      });
-
-      a.addEventListener("stalled", () => {
-        if (!goodtvDayRuntime.playing) return;
-        setGoodtvQueueStatus(
-          "연결 재시도 중…",
-          goodtvDayRuntime.queue[goodtvDayRuntime.idx],
-          goodtvDayRuntime.idx,
-          goodtvDayRuntime.queue.length
-        );
-      });
-    }
-
-    qs("#goodtv-play")
-      .off("click")
-      .on("click", async () => {
-        if (goodtvAudio.loading) return;
-        if (goodtvDayRuntime.playing) {
-          a.pause();
-          goodtvDayRuntime.playing = false;
-          goodtvDayRuntime.paused = true;
-          goodtvAudio.playing = false;
-          setGoodtvPlayBtn(false);
-          setGoodtvQueueStatus("일시정지", goodtvDayRuntime.queue[goodtvDayRuntime.idx], goodtvDayRuntime.idx, goodtvDayRuntime.queue.length);
-          return;
-        }
-
-        setGoodtvLoading(true);
-        const ctx = currentBibleCtx;
-        const session = goodtvDayRuntime.session;
-        try {
-          if (goodtvDayRuntime.paused) {
-            if (a.error || !a.src) {
-              goodtvDayRuntime.playing = true;
-              goodtvDayRuntime.paused = false;
-              await goodtvDayRuntime.playAt(goodtvDayRuntime.idx);
-            } else {
-              await a.play();
-              if (ctx !== currentBibleCtx || session !== goodtvDayRuntime.session) return;
-              goodtvDayRuntime.playing = true;
-              goodtvDayRuntime.paused = false;
-              goodtvAudio.playing = true;
-              setGoodtvPlayBtn(true);
-              setGoodtvQueueStatus("재생 중…", goodtvDayRuntime.queue[goodtvDayRuntime.idx], goodtvDayRuntime.idx, goodtvDayRuntime.queue.length);
-            }
-          } else {
-            await playGoodtvDayQueue(state);
-          }
-        } catch (_) {
-          if (ctx !== currentBibleCtx || session !== goodtvDayRuntime.session) return;
-          goodtvDayRuntime.playing = false;
-          goodtvDayRuntime.paused = !!goodtvDayRuntime.queue.length;
-          goodtvAudio.playing = false;
-          setGoodtvPlayBtn(false);
-          qs("#goodtv-day-status").text("재생하지 못했어요. 다시 눌러 주세요.");
-        } finally {
-          if (ctx === currentBibleCtx || (!goodtvDayRuntime.playing && !goodtvDayRuntime.paused)) setGoodtvLoading(false);
-        }
-      });
-
-    qs("#goodtv-repeat")
-      .off("click")
-      .on("click", () => {
-        goodtvDayRuntime.repeat = !goodtvDayRuntime.repeat;
-        a.loop = goodtvDayRuntime.repeat;
-        qs("#goodtv-repeat")
-          .attr("aria-pressed", String(goodtvDayRuntime.repeat))
-          .attr("title", goodtvDayRuntime.repeat ? "한 장 반복 끄기" : "현재 장 반복 켜기")
-          .toggleClass("bg-blue-100 dark:bg-blue-900", goodtvDayRuntime.repeat);
-        renderGoodtvRange(goodtvDayRuntime.queue);
-      });
-
-    a.addEventListener("error", () => {
-      if (goodtvAudio.loading || !goodtvDayRuntime.playing) return;
-      a.pause();
-      goodtvDayRuntime.playing = false;
-      goodtvDayRuntime.paused = true;
-      goodtvAudio.playing = false;
-      setGoodtvPlayBtn(false);
-      qs("#goodtv-day-status").text("재생 오류 · 다시 눌러 주세요.");
-    });
-
-    // timeupdate -> 진행바
-    a.addEventListener("timeupdate", () => {
-      const cur = a.currentTime || 0;
-      const dur = a.duration || 0;
-      const pct = dur ? Math.min(100, (cur / dur) * 100) : 0;
-
-      qs("#goodtv-time").text(fmtTime(cur));
-      qs("#goodtv-duration").text(fmtTime(dur));
-      qs("#goodtv-seek").val(pct);
-    });
-
-    // 시킹
-    qs("#goodtv-seek")
-      .off("input")
-      .on("input", function () {
-        const dur = a.duration || 0;
-        if (!dur) return;
-        const pct = Number(this.value || 0);
-        a.currentTime = (dur * pct) / 100;
-      });
-
-    // 끝나면 버튼만 정리 (큐 모드일 땐 큐 핸들러가 다음 트랙 진행)
-    a.addEventListener("ended", () => {
-      if (goodtvDayRuntime.playing) return; // ✅ 큐 모드면 여기서 처리 X
-      goodtvAudio.playing = false;
-      setGoodtvPlayBtn(false);
-    });
-  };
-
-  // =========================================================
-  // 2.2) "전체 듣기" 중 본문(#bible-modal-body) 동기화
-  // =========================================================
   const renderBibleModalForChapter = async ({
     bookNum,
     chapter,
     titleText,
   }) => {
+    const active = session;
     // 모달이 열려있을 때만 동기화
     const $modal = qs("#bible-modal");
     if (!$modal.length || $modal.hasClass("hidden")) return;
 
     try {
       const idx = await loadBibleDb();
+      if (active !== session) return;
       const longLabel = idx.bookToLong.get(bookNum) || `${bookNum}권`;
       const shortLabel = idx.bookToShort?.get(bookNum) || longLabel.slice(0, 1);
 
@@ -460,30 +312,6 @@
   // =========================================================
   // 2.5) GOODTV "선택한 Day 분량 이어듣기" (Day Queue)
   // =========================================================
-  const goodtvDayRuntime = {
-    playing: false,
-    paused: false,
-    repeat: false,
-    queue: [],
-    idx: 0,
-    session: 0,
-    playAt: null,
-    selectionKey: null,
-  };
-
-  const stopGoodtvDayQueue = () => {
-    if (!goodtvDayRuntime.playing && !goodtvDayRuntime.paused && !goodtvDayRuntime.queue.length)
-      return;
-    goodtvDayRuntime.playing = false;
-    goodtvDayRuntime.paused = false;
-    goodtvDayRuntime.queue = [];
-    goodtvDayRuntime.idx = 0;
-    goodtvDayRuntime.selectionKey = null;
-    goodtvDayRuntime.playAt = null;
-    goodtvDayRuntime.session += 1;
-    qs("#goodtv-day-status").text("정지됨");
-  };
-
   const markSelectedDayDone = (state) => {
     try {
       const p2 = loadProgress();
@@ -544,140 +372,6 @@
     return start < 0 ? [] : queue.slice(start);
   };
 
-  const renderGoodtvRange = (queue) => {
-    const first = queue[0];
-    const last = queue[queue.length - 1];
-    const range = first
-      ? queue.length > 1
-        ? first.short + first.chapter + " → " + last.short + last.chapter + "까지 이어서 재생"
-        : first.short + first.chapter + " 재생"
-      : "";
-    const current = queue[Math.min(goodtvDayRuntime.idx, queue.length - 1)];
-    const repeat = current && goodtvDayRuntime.repeat
-      ? " · " + current.short + current.chapter + " 한 장 반복"
-      : "";
-    qs("#goodtv-play-range").text(range + repeat);
-  };
-
-  const playGoodtvDayQueue = async (state) => {
-    const a = ensureGoodtvAudio();
-    const ctx = currentBibleCtx;
-    const selectionKey = getGoodtvDayKey(state);
-    const queue = goodtvDayRuntime.selectionKey === selectionKey && goodtvDayRuntime.queue.length
-      ? goodtvDayRuntime.queue
-      : await buildGoodtvRemainingQueue(state);
-    const dayQueue = await buildGoodtvDayQueue(state);
-    if (ctx !== currentBibleCtx || selectionKey !== getGoodtvDayKey(state)) return;
-    if (!queue.length) {
-      alert("선택한 Day의 성경을 먼저 선택해 주세요.");
-      return;
-    }
-
-    goodtvDayRuntime.queue = queue;
-    goodtvDayRuntime.idx = 0;
-    goodtvDayRuntime.session += 1;
-    goodtvDayRuntime.selectionKey = selectionKey;
-    const mySession = goodtvDayRuntime.session;
-    const coversWholeDay = queue.length === dayQueue.length;
-    let hadFailure = false;
-    const isCurrent = () => goodtvDayRuntime.playing && goodtvDayRuntime.session === mySession && selectionKey === getGoodtvDayKey(state);
-
-    qs("#goodtv-audio-panel").removeClass("hidden");
-    qs("#open-label").text("▲");
-    setAUDIO({ ...getAUDIO(), open: true });
-    goodtvDayRuntime.playing = true;
-    goodtvDayRuntime.paused = false;
-    renderGoodtvRange(queue);
-
-    const playAt = async (i) => {
-      if (!isCurrent()) return;
-      const item = queue[i];
-      if (!item) {
-        goodtvDayRuntime.playing = false;
-        goodtvDayRuntime.paused = false;
-        goodtvAudio.playing = false;
-        setGoodtvPlayBtn(false);
-        setGoodtvPanelText("GOOD TV 원음", "선택한 분량 재생을 마쳤습니다.");
-        qs("#goodtv-day-status").text(hadFailure
-          ? "재생하지 못한 장을 제외하고 재생 완료"
-          : coversWholeDay ? "전체 분량 재생 완료 ✓" : "남은 분량을 모두 들었습니다 ✓");
-        if (coversWholeDay && !hadFailure) {
-          markSelectedDayDone(state);
-          try { render(state); } catch (_) {}
-        }
-        setGoodtvLoading(false);
-        return;
-      }
-
-      setGoodtvLoading(true);
-      let failed = false;
-      try {
-        stopGoodtvAudio();
-        currentBibleCtx = { token: item.token, bookNum: item.bookNum, chapter: item.chapter };
-        renderGoodtvRange(queue);
-        await renderBibleModalForChapter({ bookNum: item.bookNum, chapter: item.chapter, titleText: item.short + item.chapter });
-        if (!isCurrent()) return;
-        const ref = await formatGoodtvRef(item);
-        if (!isCurrent()) return;
-        setGoodtvPanelText("GOOD TV 원음", ref);
-        const url = buildGoodTvBibleAudioUrl(item.bookNum, item.chapter);
-        goodtvAudio.lastUrl = url;
-        const result = await playGoodtvAudioWithRetry(a, url, {
-          attempts: 4,
-          timeoutMs: 8000,
-          isCurrent,
-          onAttempt: (attempt) => setGoodtvQueueStatus(attempt === 1 ? "재생 준비 중…" : "연결 재시도 중…", item, i, queue.length),
-        });
-        if (!isCurrent()) return;
-        if (result.ok) {
-          goodtvAudio.playing = true;
-          setGoodtvPlayBtn(true);
-          setGoodtvQueueStatus("재생 중…", item, i, queue.length);
-          return;
-        }
-        failed = true;
-      } catch (_) {
-        if (!isCurrent()) return;
-        failed = true;
-      } finally {
-        if (goodtvDayRuntime.session === mySession) setGoodtvLoading(false);
-      }
-
-      if (!failed || !isCurrent()) return;
-      hadFailure = true;
-      goodtvAudio.playing = false;
-      setGoodtvPlayBtn(false);
-      if (goodtvDayRuntime.repeat) {
-        goodtvDayRuntime.playing = false;
-        goodtvDayRuntime.paused = true;
-        setGoodtvQueueStatus("재생 실패 · 다시 눌러 주세요", item, i, queue.length);
-        return;
-      }
-      setGoodtvQueueStatus("재생 실패, 다음 장으로 이동합니다…", item, i, queue.length);
-      setGoodtvLoading(true);
-      await sleep(700);
-      if (!isCurrent()) return;
-      goodtvDayRuntime.idx = i + 1;
-      await playAt(goodtvDayRuntime.idx);
-    };
-
-    goodtvDayRuntime.playAt = playAt;
-    if (!a.__goodtvDayQueueBound) {
-      a.__goodtvDayQueueBound = true;
-      a.addEventListener("ended", () => {
-        if (!goodtvDayRuntime.playing) return;
-        goodtvDayRuntime.idx += 1;
-        const session = goodtvDayRuntime.session;
-        setTimeout(() => {
-          if (goodtvDayRuntime.session !== session) return;
-          goodtvDayRuntime.playAt?.(goodtvDayRuntime.idx);
-        }, 0);
-      });
-    }
-    await playAt(0);
-  };
-
-  // =========================================================
   // 3) Confetti FX (site.js wrapper optional)
   // =========================================================
   const prefersReducedMotion = () =>
@@ -908,6 +602,7 @@
     // ✅ 새 토큰(구절) 열 때: 패널은 유지하되 상태 초기화
     resetGoodtvStateKeepPanel(); // ✅
 
+    const modalSession = session;
     const cfg = getAUDIO();
     qs("#goodtv-audio-panel").toggleClass("hidden", !cfg.open);
     qs("#open-label").text(cfg.open ? "▲" : "▼");
@@ -934,6 +629,7 @@
 
     try {
       const idx = await loadBibleDb();
+      if (session !== modalSession) return;
       const bookNum = idx.shortToBook.get(parsed.short);
       const parts = expandWholeBookParts(parsed, idx, bookNum);
       const firstPart = parts?.[0];
@@ -1014,15 +710,20 @@
 
       $body.html(html || `<div class="text-sm text-gray-500">표시할 내용이 없어요.</div>`);
 
-      const ctx = currentBibleCtx;
-      const ref = await formatGoodtvRef(ctx);
-      const queue = await buildGoodtvRemainingQueue(state);
-      if (ctx !== currentBibleCtx) return;
-      goodtvDayRuntime.queue = queue;
-      goodtvDayRuntime.selectionKey = getGoodtvDayKey(state);
-      setGoodtvPanelText("GOOD TV 원음", ref);
-      renderGoodtvRange(queue);
+      const remaining = await buildGoodtvRemainingQueue(state);
+      const dayQueue = await buildGoodtvDayQueue(state);
+      if (session !== modalSession || !remaining.length) return;
+      queue = remaining;
+      wholeDay = remaining.length === dayQueue.length;
+      const first = queue[0];
+      const last = queue[queue.length - 1];
+      qs("#goodtv-play-range").text(first === last ? first.short + first.chapter : first.short + first.chapter + " ~ " + last.short + last.chapter);
+      const embedded = !!chapterClip(first);
+      qs("#goodtv-play").prop("disabled", !embedded).toggleClass("hidden", !embedded);
+      if (!embedded) qs("#goodtv-day-status").text("이 장은 아래 GOODTV 링크에서 들을 수 있어요.");
+      setChapterLink(first);
     } catch (e) {
+      if (session !== modalSession) return;
       qs("#bible-modal-subtitle").text("로드 오류");
       $body.html(
         `<div class="text-sm text-red-600">본문을 불러오지 못했어요. (오프라인이거나 파일 경로를 확인해 주세요)</div>`
@@ -1481,7 +1182,7 @@
         setSelectedDay: (d) => {
           state.selectedDay = clamp(d, DAY_MIN, days);
           setQueryDay(state.selectedDay);
-          resetGoodtvForDayChange(); // ✅ Day 변경 시 "패널 유지 + 상태 초기화"
+          resetGoodtvStateKeepPanel(); // ✅ Day 변경 시 "패널 유지 + 상태 초기화"
           render(state);
         },
       };

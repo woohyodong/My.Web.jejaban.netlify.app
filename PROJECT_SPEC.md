@@ -77,7 +77,7 @@
 
 - Tailwind CDN
 - jQuery CDN
-- GOODTV 성경 음원 URL
+- GOODTV 공식 개역개정 성경 재생목록
 - `canvas-confetti` 브라우저 번들
 
 ---
@@ -218,7 +218,7 @@
 
 - `/bible-read/data.json`
 - `/data/bible_db.json`
-- GOODTV MP3 URL
+- GOODTV 공식 YouTube 플레이어 및 장별 성경읽기 링크
 - `localStorage`
 
 특징:
@@ -363,7 +363,7 @@
 
 - 구절 파싱
 - 본문 모달 렌더링
-- GOODTV 오디오 URL 생성
+- 공식 영상의 장별 재생 구간 선택
 
 ### 6.4 기도문 저장 구조
 
@@ -532,18 +532,10 @@
 
 ### 9.7 GOODTV 오디오
 
-URL 규칙:
-
-- `https://online.goodtv.co.kr/online_bible/goodtvbible/Revision/{bookNum}/{chapter}.mp3`
-
-지원 기능:
-
-- 재생 버튼 하나로 선택한 장부터 해당 Day 끝까지 이어듣기
-- 일시정지 후 같은 위치에서 재개하며 재생 범위를 표시
-- 한 장 반복은 현재 재생 중인 장만 반복하고, 끄면 다음 장으로 이어듣기
-- 기존 연결 재시도를 유지하며, 중간부터 듣거나 실패한 장을 건너뛰면 Day 자동 완료 제외
-- 음원은 장 단위로 재생 (절별 재생 시각 정보 없음)
-- 재생 중 본문 모달 동기화
+- GOODTV가 공개한 [개역개정 성경 재생목록](https://www.youtube.com/playlist?list=PL165JoH9FbJihWd5V7-2DsHMdCP5rKOiq)을 YouTube 공식 임베드 플레이어로 재생한다.
+- `bible-read/goodtv-chapters.js`에는 공식 영상 ID, 전체 길이, 게시자가 표시한 장별 시작 시각(초)을 둔다. 장 경계를 확인할 수 없거나 플레이어를 사용할 수 없으면 GOODTV 공식 웹 성경의 해당 장으로 안내한다.
+- 선택한 장부터 그날 마지막 장까지 재생하고, 장이 바뀌면 본문을 갱신한다. 일시정지와 탐색은 영상 컨트롤에서, 한 장 반복은 앱에서 조작한다.
+- 그날 첫 장에서 시작한 분량을 마치면 완료를 기록한다. 외부 페이지에서 들은 분량은 사용자가 직접 완료 표시한다.
 
 ### 9.8 중보기도 잠금
 

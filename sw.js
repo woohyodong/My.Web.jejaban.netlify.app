@@ -1,4 +1,4 @@
-const CACHE_NAME = "jejaban-app-v3";
+const CACHE_NAME = "jejaban-app-v4";
 const CORE = [
   "/",
   "/index.html",
@@ -15,6 +15,7 @@ const CORE = [
   "/bible-read/",
   "/bible-read/index.html",
   "/bible-read/app.js",
+  "/bible-read/goodtv-chapters.js",
   "/bible-read/data.json",
   "/prayer/app.js",
   "/prayer/index.html",
